@@ -3,7 +3,10 @@ import {
   createScanner,
   type Edit,
   format as formatJson,
+  findNodeAtLocation,
   getNodeValue,
+  type JSONPath,
+  type Node,
   parseTree,
   printParseErrorCode,
   type ParseError,
@@ -227,6 +230,11 @@ function withLocation(raw: string, message: string, offset: number): string {
 }
 
 export function serializePolicy(policy: Policy): string {
+  return `${format(toDocument(policy), "")}\n`;
+}
+
+// The policy as the plain object `serializePolicy` writes out.
+function toDocument(policy: Policy): Record<string, unknown> {
   const sections: Record<string, unknown> = {};
 
   // Insertion order is preserved so an edit does not reshuffle the rest.
@@ -255,7 +263,259 @@ export function serializePolicy(policy: Policy): string {
     }
   }
 
-  return `${format(out, 0)}\n`;
+  return out;
+}
+
+// MARK: Patching
+
+// Writes `next` into `raw` by editing only the values that changed, so
+// comments and layout elsewhere survive. `rewritten` is set when the whole
+// policy had to be written out again, which drops every comment.
+export function patchPolicy(raw: string, next: Policy): { value: string; rewritten: boolean } {
+  const rewrite = { value: serializePolicy(next), rewritten: true };
+  const parsed = parsePolicy(raw);
+  const root = parseTree(raw, [], { allowTrailingComma: true });
+  if (!parsed.ok || root?.type !== "object") {
+    return rewrite;
+  }
+
+  const target = toDocument(next);
+  const ops: PatchOp[] = [];
+  diff(raw, root, [], toDocument(parsed.policy), target, ops);
+
+  let text = raw;
+  for (const op of ops) {
+    const patched = applyOp(text, op);
+    if (patched === undefined) return rewrite;
+    text = patched;
+  }
+
+  // An ACL patched into the wrong place could open access, so the result has
+  // to mean exactly what `next` means.
+  const check = parsePolicy(text);
+  if (!check.ok || !isEqual(toDocument(check.policy), target)) {
+    return rewrite;
+  }
+  // Replacing the root keeps none of the comments.
+  const rewritten = ops.some((op) => op.kind === "replace" && op.path.length === 0);
+  return { value: text, rewritten };
+}
+
+// `key` is set when appending to an object, `index` when removing from an array.
+type PatchOp =
+  | { kind: "replace"; path: JSONPath; value: unknown }
+  | { kind: "append"; path: JSONPath; key?: string; value: unknown }
+  | { kind: "remove"; path: JSONPath; key?: string; index?: number };
+
+// Descends while both sides keep their shape and emits the smallest edits.
+// Appending or removing entries needs one entry per line; otherwise the whole
+// container is rewritten.
+function diff(
+  text: string,
+  node: Node,
+  path: JSONPath,
+  prev: unknown,
+  next: unknown,
+  ops: PatchOp[],
+) {
+  if (isEqual(prev, next)) return;
+  const replace = () => ops.push({ kind: "replace", path, value: next });
+
+  if (isRecord(prev) && isRecord(next) && node.type === "object") {
+    const props = new Map((node.children ?? []).map((prop) => [propertyKey(prop), prop]));
+    const nested: PatchOp[] = [];
+    let removed = 0;
+    let appended = 0;
+
+    for (const key of Object.keys(prev)) {
+      if (!Object.hasOwn(next, key) && props.has(key)) {
+        nested.push({ kind: "remove", path, key });
+        removed++;
+      }
+    }
+    for (const [key, value] of Object.entries(next)) {
+      const valueNode = props.get(key)?.children?.[1];
+      if (!valueNode) {
+        nested.push({ kind: "append", path, key, value });
+        appended++;
+      } else if (!Object.hasOwn(prev, key)) {
+        // Written, but not in the model, like an empty `"ssh": []`.
+        nested.push({ kind: "replace", path: [...path, key], value });
+      } else {
+        diff(text, valueNode, [...path, key], prev[key], value, nested);
+      }
+    }
+
+    const structural = removed + appended > 0;
+    if (structural && (props.size === removed || !isOnePerLine(text, node))) {
+      replace();
+    } else {
+      ops.push(...nested);
+    }
+    return;
+  }
+
+  const children = node.children ?? [];
+  if (
+    Array.isArray(prev) &&
+    Array.isArray(next) &&
+    node.type === "array" &&
+    children.length === prev.length &&
+    next.length > 0
+  ) {
+    // Rules are edited in place. Values are only ever removed or appended, so
+    // pairing them by position would shift them under the comments.
+    if (prev.length === next.length && !prev.some(isPrimitive)) {
+      prev.forEach((entry, index) =>
+        diff(text, children[index], [...path, index], entry, next[index], ops),
+      );
+      return;
+    }
+
+    if (isOnePerLine(text, node)) {
+      if (next.length === prev.length + 1 && isEqual(prev, next.slice(0, -1))) {
+        ops.push({ kind: "append", path, value: next[prev.length] });
+        return;
+      }
+
+      const index = prev.findIndex((entry, i) => !isEqual(entry, next[i]));
+      if (next.length === prev.length - 1 && isEqual(prev.toSpliced(index, 1), next)) {
+        ops.push({ kind: "remove", path, index });
+        return;
+      }
+    }
+  }
+
+  replace();
+}
+
+function applyOp(text: string, op: PatchOp): string | undefined {
+  const root = parseTree(text, [], { allowTrailingComma: true });
+  const node = root && findNodeAtLocation(root, op.path);
+  if (!node) return undefined;
+
+  if (op.kind === "replace") {
+    const inline = node.parent?.type === "array";
+    const value = format(op.value, lineIndent(text, node.offset), inline);
+    return applyEdits(text, [{ offset: node.offset, length: node.length, content: value }]);
+  }
+
+  const children = node.children ?? [];
+  if (op.kind === "remove") {
+    const index =
+      op.key === undefined
+        ? (op.index ?? -1)
+        : children.findIndex((prop) => propertyKey(prop) === op.key);
+    const child = children[index];
+    if (!child) return undefined;
+    const before = lineAfter(text, index === 0 ? node.offset + 1 : end(children[index - 1]));
+    const after = lineAfter(text, end(child));
+    if (!before || !after) return undefined;
+
+    // The entry takes its own line and the comments directly above it, up to
+    // a blank line.
+    let start = before.end;
+    for (let line = start; line < child.offset;) {
+      const eol = text.indexOf("\n", line);
+      if (eol < 0 || eol >= child.offset) break;
+      if (text.slice(line, eol).trim() === "") start = eol + 1;
+      line = eol + 1;
+    }
+
+    const edits: Edit[] = [{ offset: start, length: after.end - start, content: "" }];
+    // Removing the last entry leaves the one before it last.
+    if (after.comma === undefined && before.comma !== undefined) {
+      edits.push({ offset: before.comma, length: 1, content: "" });
+    }
+    return applyEdits(text, edits);
+  }
+
+  const last = children.at(-1);
+  const after = last && lineAfter(text, end(last));
+  if (!after) return undefined;
+  const indent = lineIndent(text, last.offset);
+  const entry =
+    op.key === undefined
+      ? format(op.value, indent, true)
+      : `${JSON.stringify(op.key)}: ${format(op.value, indent)}`;
+
+  // Follow the file: a trailing comma stays a trailing comma.
+  if (after.comma !== undefined) {
+    return applyEdits(text, [{ offset: after.end, length: 0, content: `${indent}${entry},\n` }]);
+  }
+  return applyEdits(text, [
+    { offset: end(last), length: 0, content: "," },
+    { offset: after.end, length: 0, content: `${indent}${entry}\n` },
+  ]);
+}
+
+// Whether every entry starts on its own line and the line ends after it.
+function isOnePerLine(text: string, node: Node): boolean {
+  const children = node.children ?? [];
+  const open = lineAfter(text, node.offset + 1);
+  return (
+    children.length > 0 &&
+    open !== undefined &&
+    open.comma === undefined &&
+    children.every((child) => lineAfter(text, end(child)) !== undefined)
+  );
+}
+
+// From `from`, skips a comma, spaces and comments up to the end of the line.
+// `end` is where the next line starts; undefined if a value comes first.
+function lineAfter(text: string, from: number): { end: number; comma?: number } | undefined {
+  const scanner = createScanner(text, false);
+  scanner.setPosition(from);
+  let comma: number | undefined;
+
+  for (;;) {
+    switch (scanner.scan()) {
+      case SyntaxKind.Trivia:
+      case SyntaxKind.LineCommentTrivia:
+      case SyntaxKind.BlockCommentTrivia:
+        continue;
+      case SyntaxKind.CommaToken:
+        if (comma !== undefined) return undefined;
+        comma = scanner.getTokenOffset();
+        continue;
+      case SyntaxKind.LineBreakTrivia:
+        return { end: scanner.getTokenOffset() + scanner.getTokenLength(), comma };
+      default:
+        return undefined;
+    }
+  }
+}
+
+function lineIndent(text: string, offset: number): string {
+  const start = text.lastIndexOf("\n", offset - 1) + 1;
+  return /^[ \t]*/.exec(text.slice(start, offset))?.[0] ?? "";
+}
+
+function end(node: Node): number {
+  return node.offset + node.length;
+}
+
+function propertyKey(prop: Node): unknown {
+  return prop.children?.[0]?.value;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value != null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a)) {
+    return Array.isArray(b) && a.length === b.length && a.every((v, i) => isEqual(v, b[i]));
+  }
+  if (isRecord(a) && isRecord(b)) {
+    const keys = Object.keys(a);
+    return (
+      keys.length === Object.keys(b).length &&
+      keys.every((key) => Object.hasOwn(b, key) && isEqual(a[key], b[key]))
+    );
+  }
+  return false;
 }
 
 // MARK: Catalog helpers
@@ -602,9 +862,9 @@ const INLINE_WIDTH = 120;
 
 // Keeps arrays of primitives, and short rule objects, on one line, the way
 // Tailscale and Headscale policy examples are written.
-function format(value: unknown, depth: number, allowInline = false): string {
-  const indent = "  ".repeat(depth);
-  const inner = "  ".repeat(depth + 1);
+// `indent` is that of the line the value starts on.
+function format(value: unknown, indent: string, allowInline = false): string {
+  const inner = `${indent}  `;
 
   if (Array.isArray(value)) {
     if (value.length === 0) {
@@ -614,7 +874,7 @@ function format(value: unknown, depth: number, allowInline = false): string {
       return `[${value.map((entry) => JSON.stringify(entry)).join(", ")}]`;
     }
     // Rules live inside arrays, and those are the objects worth inlining.
-    const entries = value.map((entry) => `${inner}${format(entry, depth + 1, true)}`);
+    const entries = value.map((entry) => `${inner}${format(entry, inner, true)}`);
     return `[\n${entries.join(",\n")}\n${indent}]`;
   }
 
@@ -630,7 +890,7 @@ function format(value: unknown, depth: number, allowInline = false): string {
     }
 
     const body = entries.map(
-      ([key, entry]) => `${inner}${JSON.stringify(key)}: ${format(entry, depth + 1)}`,
+      ([key, entry]) => `${inner}${JSON.stringify(key)}: ${format(entry, inner)}`,
     );
     return `{\n${body.join(",\n")}\n${indent}}`;
   }

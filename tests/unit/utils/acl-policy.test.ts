@@ -10,6 +10,8 @@ import {
   isValidRoute,
   isValidTagName,
   parsePolicy,
+  patchPolicy,
+  type Policy,
   policyDestinations,
   policySources,
   serializePolicy,
@@ -316,6 +318,257 @@ describe("serializePolicy", () => {
     });
 
     expect(output.indexOf(`"hosts"`)).toBeLessThan(output.indexOf(`"groups"`));
+  });
+});
+
+// Hand-written the way policies grow: mixed indentation, a comment above each
+// rule, comments after entries, a commented-out entry and trailing commas.
+const COMMENTED = `{
+  // Policy for the example tailnet
+
+  "groups": {
+    "group:eng": ["alice@", "bob@"],
+    "group:ops": ["carol@"]
+  },
+  // Exit nodes are approved without review
+  "autoApprovers": {
+      "exitNode": ["tag:exit"]
+  },
+  "hosts": {
+      // CI runner
+      "build": "100.64.0.10",
+      "wiki": "100.64.0.11",
+  },
+    "acls": [
+        // Engineers reach the build server
+        {
+          "action": "accept",
+          "src": ["group:eng"],
+          "dst": ["build:*"]
+        },
+        // Lab networks
+        {
+          "action": "accept",
+          "src": ["group:ops"],
+          "dst": [
+              "192.168.10.0/24:*", // lab A
+              //"192.168.11.0/24:*",
+              "192.168.12.0/24:*"
+          ]
+        },
+        // Everyone reaches the wiki
+        {
+          "action": "accept",
+          "src": ["autogroup:member"],
+          "dst": ["wiki:443"]
+        },
+
+    ],
+  "ssh": [],
+  "nodeAttrs": [
+    { "target": ["tag:exit"], "attr": ["suggest-exit-node"] },
+  ],
+}
+`;
+
+const FIRST_RULE = `        // Engineers reach the build server
+        {
+          "action": "accept",
+          "src": ["group:eng"],
+          "dst": ["build:*"]
+        },
+`;
+
+const LAST_RULE = `        // Everyone reaches the wiki
+        {
+          "action": "accept",
+          "src": ["autogroup:member"],
+          "dst": ["wiki:443"]
+        },
+`;
+
+const LAB_DESTINATIONS = `"dst": [
+              "192.168.10.0/24:*", // lab A
+              //"192.168.11.0/24:*",
+              "192.168.12.0/24:*"
+          ]`;
+
+function patch(change: (policy: Policy) => Policy, raw = COMMENTED) {
+  const result = patchPolicy(raw, change(parseOrThrow(raw).policy));
+  expect(result.rewritten).toBe(false);
+  return result.value;
+}
+
+// Asserts the replacement happens exactly once, so a typo can't pass as a no-op.
+function replaceOnce(text: string, search: string, replacement: string) {
+  expect(text.split(search)).toHaveLength(2);
+  return text.replace(search, replacement);
+}
+
+function withLabDestinations(dst: (current: string[]) => string[]) {
+  return (policy: Policy) => ({
+    ...policy,
+    acls: policy.acls.map((rule, i) => (i === 1 ? { ...rule, dst: dst(rule.dst) } : rule)),
+  });
+}
+
+describe("patchPolicy", () => {
+  test("rewrites only the field of a rule that changed", () => {
+    const output = patch((policy) => ({
+      ...policy,
+      acls: policy.acls.map((rule, i) =>
+        i === 1 ? { ...rule, src: ["group:ops", "alice@"] } : rule,
+      ),
+    }));
+
+    expect(output).toBe(
+      replaceOnce(COMMENTED, `"src": ["group:ops"]`, `"src": ["group:ops", "alice@"]`),
+    );
+  });
+
+  test("appends a rule after a trailing comma, indented like the rules before it", () => {
+    const output = patch((policy) => ({
+      ...policy,
+      acls: [...policy.acls, { action: "accept", src: ["bob@"], dst: ["build:22"], extra: {} }],
+    }));
+
+    expect(output).toBe(
+      replaceOnce(
+        COMMENTED,
+        LAST_RULE,
+        `${LAST_RULE}        { "action": "accept", "src": ["bob@"], "dst": ["build:22"] },\n`,
+      ),
+    );
+  });
+
+  test.each([
+    { index: 0, removed: FIRST_RULE },
+    { index: 2, removed: LAST_RULE },
+  ])("removes rule $index with the comment above it", ({ index, removed }) => {
+    const output = patch((policy) => ({
+      ...policy,
+      acls: policy.acls.filter((_, i) => i !== index),
+    }));
+
+    expect(output).toBe(replaceOnce(COMMENTED, removed, ""));
+  });
+
+  test("keeps a comment separated from the removed entry by a blank line", () => {
+    const output = patch((policy) => ({ ...policy, groups: {} }));
+
+    expect(output).toBe(
+      replaceOnce(
+        COMMENTED,
+        `  "groups": {\n    "group:eng": ["alice@", "bob@"],\n    "group:ops": ["carol@"]\n  },\n`,
+        "",
+      ),
+    );
+  });
+
+  test("removes an entry with the comment on its line, not the one above the next", () => {
+    const withoutFirst = patch(withLabDestinations((dst) => dst.slice(1)));
+    expect(withoutFirst).toBe(
+      replaceOnce(COMMENTED, `              "192.168.10.0/24:*", // lab A\n`, ""),
+    );
+
+    // The last entry has no comma, so the one before it loses its own.
+    const withoutLast = patch(withLabDestinations((dst) => dst.slice(0, 1)));
+    expect(withoutLast).toBe(
+      replaceOnce(
+        COMMENTED,
+        `"192.168.10.0/24:*", // lab A\n              //"192.168.11.0/24:*",\n              "192.168.12.0/24:*"\n`,
+        `"192.168.10.0/24:*" // lab A\n`,
+      ),
+    );
+  });
+
+  test("rewrites a list that loses and gains a value instead of shifting values under comments", () => {
+    const output = patch(withLabDestinations((dst) => [...dst.slice(1), "192.168.13.0/24:*"]));
+
+    expect(output).toBe(
+      replaceOnce(COMMENTED, LAB_DESTINATIONS, `"dst": ["192.168.12.0/24:*", "192.168.13.0/24:*"]`),
+    );
+  });
+
+  test("renames a host by moving it to the end without its comments", () => {
+    const output = patch((policy) => ({
+      ...policy,
+      hosts: { wiki: "100.64.0.11", ci: "100.64.0.10" },
+    }));
+
+    const moved = replaceOnce(
+      COMMENTED,
+      `"wiki": "100.64.0.11",\n`,
+      `"wiki": "100.64.0.11",\n      "ci": "100.64.0.10",\n`,
+    );
+    expect(output).toBe(
+      replaceOnce(moved, `      // CI runner\n      "build": "100.64.0.10",\n`, ""),
+    );
+  });
+
+  test("adds a group after an entry without a trailing comma", () => {
+    const output = patch((policy) => setUserGroups(policy, "dave", ["group:sre"]));
+
+    expect(output).toBe(
+      replaceOnce(
+        COMMENTED,
+        `    "group:ops": ["carol@"]\n`,
+        `    "group:ops": ["carol@"],\n    "group:sre": ["dave@"]\n`,
+      ),
+    );
+  });
+
+  test("fills a section that is written but empty", () => {
+    const output = patch((policy) => ({
+      ...policy,
+      ssh: [
+        { action: "accept", src: ["group:ops"], dst: ["tag:exit"], users: ["root"], extra: {} },
+      ],
+    }));
+
+    expect(output).toBe(
+      replaceOnce(
+        COMMENTED,
+        `"ssh": []`,
+        `"ssh": [\n    { "action": "accept", "src": ["group:ops"], "dst": ["tag:exit"], "users": ["root"] }\n  ]`,
+      ),
+    );
+  });
+
+  test("rewrites a list written on one line instead of inserting into it", () => {
+    const raw = `{ "acls": [{ "action": "accept", "src": ["alice@"], "dst": ["build:*"] }] }`;
+    const output = patch(
+      (policy) => ({
+        ...policy,
+        acls: [...policy.acls, { action: "accept", src: ["bob@"], dst: ["wiki:*"], extra: {} }],
+      }),
+      raw,
+    );
+
+    expect(output).toBe(
+      `{ "acls": [\n  { "action": "accept", "src": ["alice@"], "dst": ["build:*"] },\n  { "action": "accept", "src": ["bob@"], "dst": ["wiki:*"] }\n] }`,
+    );
+  });
+
+  test.each([
+    { name: "an empty policy", raw: "" },
+    { name: "a policy written on one line", raw: `{ "hosts": { "wiki": "100.64.0.11" } }` },
+    // The patch lands in the first `hosts`, which the second overrides.
+    {
+      name: "a patch that would not mean the new policy",
+      raw: `{\n  "hosts": {\n    "build": "100.64.0.10"\n  },\n  "hosts": {\n    "wiki": "100.64.0.11"\n  }\n}`,
+    },
+  ])("reports rewriting $name", ({ raw }) => {
+    const { policy } = parseOrThrow(raw);
+    const next = {
+      ...policy,
+      groups: { "group:eng": ["alice@"] },
+      hosts: { ...policy.hosts, docs: "100.64.0.12" },
+    };
+    const result = patchPolicy(raw, next);
+
+    expect(result.rewritten).toBe(true);
+    expect(parseOrThrow(result.value).policy).toEqual(parseOrThrow(serializePolicy(next)).policy);
   });
 });
 
