@@ -96,11 +96,17 @@ trailing commas as they are.
 
 Nothing is sent to Headscale until **Save** is pressed.
 
-:::warning[Comments are not preserved]
-HuJSON allows comments and trailing commas. Headplane reads them, but the
-structured editors regenerate the policy text, which drops comments. The Rules
-and Tags & Groups tabs show a notice when the loaded policy contains comments.
-To keep them, edit in the file editor instead.
+:::note[Comments and layout]
+HuJSON allows comments and trailing commas. The structured editors and
+**Edit groups** on the **Users** page change only the part of the policy an edit
+touches, so comments, blank lines and indentation elsewhere stay as written.
+
+An entry's comments are the rest of its own line and the comment lines directly
+above it, up to a blank line. Removing the entry removes them too. Renaming a
+group, tag or host moves it to the end of its section and drops its comments. A
+list that changes by more than one entry in one edit, or one not written with
+one entry per line, is written out again as a whole, dropping the comments
+inside it. **Preview changes** shows exactly what changes.
 :::
 
 Top-level keys the structured editor doesn't handle, such as `nodeAttrs`

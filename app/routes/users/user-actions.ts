@@ -7,8 +7,9 @@ import { usersResource } from "~/server/headscale/live-store";
 import { ActionError, createAction } from "~/server/web/actions";
 import { type AuthService, isUserPrincipal } from "~/server/web/auth";
 import { Capabilities, Roles, type Role } from "~/server/web/roles";
-import { isValidGroupName, parsePolicy, serializePolicy, setUserGroups } from "~/utils/acl-policy";
+import { isValidGroupName, parsePolicy, patchPolicy, setUserGroups } from "~/utils/acl-policy";
 import { invalid, list, ok } from "~/utils/form";
+import log from "~/utils/log";
 
 import { username } from "./schemas";
 
@@ -154,10 +155,9 @@ export const userAction = createAction({
           throw new ActionError(`The ACL policy couldn't be parsed: ${parsed.error}`);
         }
 
+        const patched = patchPolicy(policy, setUserGroups(parsed.policy, input.user_name, groups));
         try {
-          await api.policy.set(
-            serializePolicy(setUserGroups(parsed.policy, input.user_name, groups)),
-          );
+          await api.policy.set(patched.value);
         } catch (error) {
           // Headscale refuses policy writes in `file` mode. The UI hides group
           // editing then, but a stale page can still get here.
@@ -169,6 +169,15 @@ export const userAction = createAction({
           }
 
           throw error;
+        }
+
+        // Unlike the ACL page, nobody previews this change before it is saved.
+        if (patched.rewritten && parsed.hasComments) {
+          log.warn(
+            "api",
+            "Couldn't update the groups of %s in place, so the ACL policy was rewritten and its comments were dropped",
+            input.user_name,
+          );
         }
 
         return ok("Groups updated");
