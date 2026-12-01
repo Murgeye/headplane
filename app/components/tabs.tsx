@@ -52,7 +52,7 @@ function Tab({
       {...props}
       className={cn(
         "pl-2 pr-3 py-2.5",
-        "data-[selected]:bg-mist-50 dark:data-[selected]:bg-mist-950",
+        "data-[active]:bg-mist-50 dark:data-[active]:bg-mist-950",
         "focus:outline-hidden focus:ring-2 focus:ring-indigo-500/40 focus:ring-offset-1 z-10",
         "dark:focus:ring-indigo-400/40 dark:focus:ring-offset-mist-900",
         "border-r border-mist-200 dark:border-mist-800",
